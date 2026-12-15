@@ -1,87 +1,89 @@
+# ==============================================================================
+# Configuração local do AjaRemote (config.json).
+#
+# - O arquivo fica na pasta do programa (do .exe ou do script), e não na pasta
+#   de trabalho atual: aberto por um atalho ou pelo Agendador de Tarefas, a
+#   pasta atual pode ser outra (ex.: C:\Windows\System32).
+# - A gravação é atômica (arquivo temporário + os.replace).
+# - A senha da matriz é salva protegida pela DPAPI (segredo.py).
+# ==============================================================================
+
 import json
 import os
-import requests
+import sys
+import tempfile
+
+import segredo
 
 DEFAULT_IP = "192.168.1.100"
-CONFIG_FILE = "config.json"
+NOME_CONFIG = "config.json"
+VARIAVEL_PASTA = "AJAREMOTE_PASTA"
+
+
+def pasta_aplicacao():
+    """Pasta onde fica o config.json."""
+    pasta = os.environ.get(VARIAVEL_PASTA)
+    if pasta:
+        return os.path.abspath(pasta)
+    if getattr(sys, "frozen", False):  # executável do PyInstaller
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def caminho_config():
+    return os.path.join(pasta_aplicacao(), NOME_CONFIG)
 
 
 class ConfigManager:
 
     @staticmethod
-    def carregar_ip():
-        if os.path.exists(CONFIG_FILE):
+    def _ler():
+        try:
+            with open(caminho_config(), "r", encoding="utf-8") as f:
+                dados = json.load(f)
+            return dados if isinstance(dados, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _salvar(**valores):
+        dados = ConfigManager._ler()
+        dados.update(valores)
+        caminho = caminho_config()
+        pasta = os.path.dirname(caminho)
+        os.makedirs(pasta, exist_ok=True)
+        fd, temporario = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=pasta)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(dados, f, ensure_ascii=False, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temporario, caminho)
+        except BaseException:
             try:
-                with open(CONFIG_FILE, "r") as f:
-                    dados = json.load(f)
-                    return dados.get("ip_matriz", None)
-            except Exception:
-                return None
-        return None
+                os.remove(temporario)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
-    def salvar_ip(ip):
+    def carregar_ip():
+        return str(ConfigManager._ler().get("ip_matriz") or "").strip() or None
+
+    @staticmethod
+    def carregar_senha():
+        """
+        Senha da matriz salva; "" se não houver. None se existir mas não puder
+        ser lida (config.json vindo de outro computador ou usuário).
+        """
+        return segredo.revelar(ConfigManager._ler().get("senha_matriz", ""))
+
+    @staticmethod
+    def salvar_matriz(ip, senha):
+        """Salva endereço e senha (protegida). True se gravou."""
         try:
-            dados = {}
-            if os.path.exists(CONFIG_FILE):
-                try:
-                    with open(CONFIG_FILE, "r") as f:
-                        dados = json.load(f)
-                except Exception:
-                    dados = {}
-            dados["ip_matriz"] = ip
-            with open(CONFIG_FILE, "w") as f:
-                json.dump(dados, f, indent=4)
+            ConfigManager._salvar(ip_matriz=ip, senha_matriz=segredo.proteger(senha))
             return True
-        except Exception as e:
-            print(f"Erro ao salvar IP: {e}")
+        except OSError as e:
+            print(f"Erro ao salvar {caminho_config()}: {e}", file=sys.stderr)
             return False
-
-
-class KumoController:
-
-    @staticmethod
-    def comutar_destino(ip_matriz: str, destino: int, origem: int):
-        """Comuta uma origem para um destino na matriz AJA KUMO via HTTP REST API."""
-        url = f"http://{ip_matriz}/options"
-        payload = {
-            "paramName": f"eParamID_XKEY_Destination{destino}Source",
-            "newValue": str(origem),
-        }
-        try:
-            response = requests.post(url, json=payload, timeout=3)
-            if response.status_code == 200:
-                return True, "Comutação realizada com sucesso."
-            else:
-                return False, f"Status: {response.status_code}"
-        except Exception as e:
-            return False, f"Erro: {str(e)}"
-
-    @staticmethod
-    def obter_estado_matriz(ip_matriz: str):
-        """Lê o estado atual de todas as 64 saídas/destinos da matriz."""
-        url = f"http://{ip_matriz}/options"
-        estado = {}
-        try:
-            response = requests.get(url, timeout=4)
-            if response.status_code == 200:
-                dados = response.json()
-                for item in dados:
-                    param = item.get("paramName", "")
-                    if param.startswith(
-                        "eParamID_XKEY_Destination"
-                    ) and param.endswith("Source"):
-                        try:
-                            dest_num = int(
-                                param.replace(
-                                    "eParamID_XKEY_Destination", ""
-                                ).replace("Source", "")
-                            )
-                            orig_num = int(item.get("value", 0))
-                            estado[dest_num] = orig_num
-                        except ValueError:
-                            continue
-                return True, estado
-            return False, f"Status: {response.status_code}"
-        except Exception as e:
-            return False, str(e)
